@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useRef } from "react";
 import { io, Socket } from "socket.io-client";
 import { motion, AnimatePresence } from "motion/react";
 import { 
@@ -18,15 +18,23 @@ import {
   ArrowRight
 } from "lucide-react";
 
-// Initialize socket outside component to avoid multiple connections
+// Initialize socket outside component
 const socket: Socket = io();
 
+// STUN servers for WebRTC
+const rtcConfig = {
+  iceServers: [
+    { urls: "stun:stun.l.google.com:19302" },
+    { urls: "stun:stun1.l.google.com:19302" },
+  ],
+};
+
 type Player = "X" | "O" | null;
-type GameStatus = "waiting" | "playing" | "finished" | "draw";
 
 export default function App() {
   const [roomId, setRoomId] = useState("");
   const [inRoom, setInRoom] = useState(false);
+  const [isInitiator, setIsInitiator] = useState(false);
   const [symbol, setSymbol] = useState<Player>(null);
   const [board, setBoard] = useState<Player[]>(Array(9).fill(null));
   const [turn, setTurn] = useState<Player>("X");
@@ -34,6 +42,78 @@ export default function App() {
   const [numPlayers, setNumPlayers] = useState(0);
   const [copied, setCopied] = useState(false);
   const [error, setError] = useState("");
+  const [p2pConnected, setP2pConnected] = useState(false);
+
+  const pcRef = useRef<RTCPeerConnection | null>(null);
+  const dcRef = useRef<RTCDataChannel | null>(null);
+
+  const calculateWinner = (squares: Player[]) => {
+    const lines = [
+      [0, 1, 2], [3, 4, 5], [6, 7, 8],
+      [0, 3, 6], [1, 4, 7], [2, 5, 8],
+      [0, 4, 8], [2, 4, 6],
+    ];
+    for (let i = 0; i < lines.length; i++) {
+      const [a, b, c] = lines[i];
+      if (squares[a] && squares[a] === squares[b] && squares[a] === squares[c]) {
+        return squares[a];
+      }
+    }
+    return null;
+  };
+
+  const handleDataChannelMessage = useCallback((event: MessageEvent) => {
+    const data = JSON.parse(event.data);
+    if (data.type === "move") {
+      setBoard(data.board);
+      setTurn(data.turn);
+      const win = calculateWinner(data.board);
+      if (win) {
+        setWinner(win);
+      } else if (data.board.every((cell: Player) => cell !== null)) {
+        setWinner("draw");
+      }
+    } else if (data.type === "reset") {
+      setBoard(Array(9).fill(null));
+      setTurn("X");
+      setWinner(null);
+    }
+  }, []);
+
+  const setupPeerConnection = useCallback((room: string, initiator: boolean) => {
+    const pc = new RTCPeerConnection(rtcConfig);
+    pcRef.current = pc;
+
+    pc.onicecandidate = (event) => {
+      if (event.candidate) {
+        socket.emit("signal", { roomId: room, signal: { candidate: event.candidate } });
+      }
+    };
+
+    pc.onconnectionstatechange = () => {
+      if (pc.connectionState === "connected") setP2pConnected(true);
+      if (pc.connectionState === "disconnected" || pc.connectionState === "failed") {
+        setP2pConnected(false);
+        setError("P2P Connection Lost");
+      }
+    };
+
+    if (initiator) {
+      const dc = pc.createDataChannel("game-data");
+      dcRef.current = dc;
+      dc.onopen = () => setP2pConnected(true);
+      dc.onmessage = handleDataChannelMessage;
+    } else {
+      pc.ondatachannel = (event) => {
+        const dc = event.channel;
+        dcRef.current = dc;
+        dc.onopen = () => setP2pConnected(true);
+        dc.onmessage = handleDataChannelMessage;
+      };
+    }
+
+    return pc;
+  }, [handleDataChannelMessage]);
 
   const joinRoom = (id: string) => {
     if (!id.trim()) return;
@@ -48,61 +128,93 @@ export default function App() {
   };
 
   const makeMove = (index: number) => {
-    if (board[index] || winner || turn !== symbol || numPlayers < 2) return;
-    socket.emit("make-move", { roomId, index, symbol });
+    if (board[index] || winner || turn !== symbol || !p2pConnected) return;
+
+    const newBoard = [...board];
+    newBoard[index] = symbol;
+    const nextTurn = symbol === "X" ? "O" : "X";
+
+    setBoard(newBoard);
+    setTurn(nextTurn);
+
+    const win = calculateWinner(newBoard);
+    if (win) {
+      setWinner(win);
+    } else if (newBoard.every((cell) => cell !== null)) {
+      setWinner("draw");
+    }
+
+    if (dcRef.current?.readyState === "open") {
+      dcRef.current.send(JSON.stringify({
+        type: "move",
+        board: newBoard,
+        turn: nextTurn
+      }));
+    }
   };
 
   const resetGame = () => {
-    socket.emit("reset-game", roomId);
+    setBoard(Array(9).fill(null));
+    setTurn("X");
+    setWinner(null);
+    if (dcRef.current?.readyState === "open") {
+      dcRef.current.send(JSON.stringify({ type: "reset" }));
+    }
   };
 
   useEffect(() => {
-    socket.on("player-assignment", (assignedSymbol: Player) => {
-      setSymbol(assignedSymbol);
+    socket.on("room-joined", async ({ roomId: joinedRoom, isInitiator: initiator }) => {
       setInRoom(true);
+      setIsInitiator(initiator);
+      setSymbol(initiator ? "X" : "O");
+      setNumPlayers(initiator ? 1 : 2);
+      
+      const pc = setupPeerConnection(joinedRoom, initiator);
+
+      if (initiator) {
+        const offer = await pc.createOffer();
+        await pc.setLocalDescription(offer);
+        socket.emit("signal", { roomId: joinedRoom, signal: { sdp: pc.localDescription } });
+      }
     });
 
-    socket.on("game-start", (data: { board: Player[]; turn: Player; players: number }) => {
-      setBoard(data.board);
-      setTurn(data.turn);
-      setNumPlayers(data.players);
-      setWinner(null);
+    socket.on("peer-joined", () => {
+      setNumPlayers(2);
     });
 
-    socket.on("move-made", (data: { board: Player[]; turn: Player }) => {
-      setBoard(data.board);
-      setTurn(data.turn);
+    socket.on("signal", async (signal) => {
+      const pc = pcRef.current;
+      if (!pc) return;
+
+      if (signal.sdp) {
+        await pc.setRemoteDescription(new RTCSessionDescription(signal.sdp));
+        if (pc.remoteDescription?.type === "offer") {
+          const answer = await pc.createAnswer();
+          await pc.setLocalDescription(answer);
+          socket.emit("signal", { roomId, signal: { sdp: pc.localDescription } });
+        }
+      } else if (signal.candidate) {
+        await pc.addIceCandidate(new RTCIceCandidate(signal.candidate));
+      }
     });
 
-    socket.on("game-over", (data: { winner: Player | "draw" }) => {
-      setWinner(data.winner);
-    });
-
-    socket.on("game-reset", (data: { board: Player[]; turn: Player }) => {
-      setBoard(data.board);
-      setTurn(data.turn);
-      setWinner(null);
-    });
-
-    socket.on("player-left", () => {
-      setError("Opponent disconnected. Session terminated.");
+    socket.on("peer-left", () => {
+      setError("Peer disconnected. Session terminated.");
       setNumPlayers(1);
-      setWinner(null);
+      setP2pConnected(false);
+      pcRef.current?.close();
     });
 
-    socket.on("error", (msg: string) => {
-      setError(msg);
-    });
+    socket.on("error", (msg: string) => setError(msg));
 
     return () => {
-      socket.off("player-assignment");
-      socket.off("game-start");
-      socket.off("move-made");
-      socket.off("game-over");
-      socket.off("game-reset");
+      socket.off("room-joined");
+      socket.off("peer-joined");
+      socket.off("signal");
+      socket.off("peer-left");
       socket.off("error");
     };
-  }, [roomId]);
+  }, [roomId, setupPeerConnection]);
 
   const copyRoomId = () => {
     navigator.clipboard.writeText(roomId);
@@ -120,7 +232,7 @@ export default function App() {
         >
           <div className="mb-12 text-center">
             <h1 className="text-5xl font-light tracking-tight text-natural-moss mb-2">Silvan</h1>
-            <p className="text-[10px] uppercase tracking-[0.3em] font-sans opacity-60">Tactical Board Game</p>
+            <p className="text-[10px] uppercase tracking-[0.3em] font-sans opacity-60">P2P Tactical Game</p>
           </div>
 
           <div className="space-y-10">
@@ -172,19 +284,19 @@ export default function App() {
       <aside className="hidden lg:flex w-80 border-r border-natural-border flex-col p-10 bg-natural-secondary">
         <div className="mb-12">
           <h1 className="text-4xl font-light tracking-tight mb-1 text-natural-moss">Silvan</h1>
-          <p className="text-[10px] uppercase tracking-widest opacity-60 font-sans">Tactical Board Game</p>
+          <p className="text-[10px] uppercase tracking-widest opacity-60 font-sans">P2P Connection Layer</p>
         </div>
 
         <div className="space-y-10 flex-grow">
           <div className="space-y-6">
             <div className="flex justify-between items-end border-b border-natural-border pb-2">
-              <span className="text-[10px] uppercase tracking-widest font-sans opacity-60">You ({symbol})</span>
-              <span className={`text-2xl italic ${symbol === 'X' ? 'text-natural-moss' : 'text-natural-earth'}`}>Active</span>
+              <span className="text-[10px] uppercase tracking-widest font-sans opacity-60">Identity</span>
+              <span className={`text-2xl italic ${symbol === 'X' ? 'text-natural-moss' : 'text-natural-earth'}`}>{isInitiator ? 'Host (X)' : 'Peer (O)'}</span>
             </div>
             <div className="flex justify-between items-end border-b border-natural-border pb-2">
-              <span className="text-[10px] uppercase tracking-widest font-sans opacity-60">Opponent</span>
-              <span className={`text-2xl italic ${symbol === 'X' ? 'text-natural-earth' : 'text-natural-moss'} opacity-40`}>
-                {numPlayers < 2 ? 'Waiting...' : 'Connected'}
+              <span className="text-[10px] uppercase tracking-widest font-sans opacity-60">Status</span>
+              <span className={`text-sm italic font-sans uppercase tracking-widest ${p2pConnected ? 'text-green-600' : 'text-orange-500'}`}>
+                {p2pConnected ? 'P2P Synchronized' : numPlayers < 2 ? 'Waiting for Peer' : 'Negotiating...'}
               </span>
             </div>
           </div>
@@ -193,22 +305,22 @@ export default function App() {
             <div className="text-[10px] uppercase tracking-[0.2em] opacity-50 mb-6 font-sans text-center">Session Metrics</div>
             <div className="flex justify-around items-center">
               <div className="text-center">
-                <div className="text-4xl font-light text-natural-moss">{symbol === 'X' ? 'X' : 'O'}</div>
+                <div className="text-4xl font-light text-natural-moss">{symbol}</div>
                 <div className="text-[9px] uppercase font-sans mt-2 tracking-widest">Player</div>
               </div>
               <div className="w-px h-12 bg-natural-border"></div>
               <div className="text-center">
-                <div className="text-4xl font-light text-natural-moss">{numPlayers}</div>
-                <div className="text-[9px] uppercase font-sans mt-2 tracking-widest">Nodes</div>
+                <div className="text-sm font-sans font-bold text-natural-moss">{p2pConnected ? 'OPEN' : 'LOCKED'}</div>
+                <div className="text-[9px] uppercase font-sans mt-2 tracking-widest">Channel</div>
               </div>
             </div>
           </div>
 
           <div className="space-y-4">
-            <div className="text-[11px] uppercase tracking-widest font-sans opacity-60 ml-2">Node connection</div>
+            <div className="text-[11px] uppercase tracking-widest font-sans opacity-60 ml-2">Secure Link</div>
             <div className="flex items-center gap-3 py-3 px-5 bg-white/40 rounded-full border border-white/60">
-              <div className={`w-2 h-2 rounded-full ${numPlayers < 2 ? 'bg-orange-400' : 'bg-green-600'} animate-pulse`}></div>
-              <span className="text-[11px] font-sans tracking-wide uppercase">Room: <span className="font-bold">{roomId}</span></span>
+              <div className={`w-2 h-2 rounded-full ${p2pConnected ? 'bg-green-600' : 'bg-orange-400'} animate-pulse`}></div>
+              <span className="text-[11px] font-sans tracking-wide uppercase truncate">ID: <span className="font-bold">{roomId}</span></span>
               <button 
                 onClick={copyRoomId}
                 className="ml-auto text-natural-moss/40 hover:text-natural-moss transition-colors"
@@ -224,7 +336,7 @@ export default function App() {
             onClick={copyRoomId}
             className="w-full py-4 bg-natural-moss text-white rounded-full font-sans text-[10px] tracking-widest uppercase hover:bg-natural-moss/90 transition-all active:scale-95 shadow-lg shadow-natural-moss/10"
           >
-            Invite Colleague
+            Copy Invite Code
           </button>
         </div>
       </aside>
@@ -233,19 +345,16 @@ export default function App() {
       <main className="flex-grow flex flex-col items-center justify-center relative p-8">
         <header className="lg:hidden absolute top-6 left-6 right-6 flex justify-between items-center bg-natural-secondary/80 backdrop-blur p-4 rounded-2xl border border-natural-border">
            <h1 className="text-xl font-light tracking-tight text-natural-moss">Silvan</h1>
-           <div className="flex items-center gap-2">
-             <div className={`w-2 h-2 rounded-full ${numPlayers < 2 ? 'bg-orange-400' : 'bg-green-600'}`}></div>
-             <span className="text-[10px] font-sans font-bold uppercase tracking-widest opacity-60">ID: {roomId}</span>
-           </div>
+           <div className={`w-2 h-2 rounded-full ${p2pConnected ? 'bg-green-600' : 'bg-orange-400'}`}></div>
         </header>
 
         <div className="absolute top-10 right-10 hidden md:flex items-center gap-6">
           <div className="text-right">
             <div className="text-[10px] uppercase tracking-widest font-sans opacity-60">
-              {winner ? 'Outcome' : 'Current Status'}
+              {winner ? 'Outcome' : p2pConnected ? 'Active Grid' : 'Handshake'}
             </div>
             <div className="text-lg italic">
-              {winner ? (winner === 'draw' ? 'Node Stalled' : `${winner === symbol ? 'Victory' : 'Remote Victory'}`) : (numPlayers < 2 ? 'Handshake Required' : `${turn === symbol ? "Your Move (" + symbol + ")" : "Remote Move (" + turn + ")"}`)}
+              {winner ? (winner === 'draw' ? 'Equality' : `${winner === symbol ? 'Victory' : 'Remote Victory'}`) : (!p2pConnected ? 'Establishing...' : `${turn === symbol ? "Your Move (" + symbol + ")" : "Peer Move (" + turn + ")"}`)}
             </div>
           </div>
           <div className={`w-12 h-12 rounded-full border-2 border-natural-border flex items-center justify-center font-bold text-xl italic ${turn === 'X' ? 'text-natural-moss' : 'text-natural-earth'}`}>
@@ -255,7 +364,7 @@ export default function App() {
 
         <div className="mb-12 md:hidden text-center mt-20">
           <h2 className="text-3xl font-light italic">
-            {winner ? (winner === 'draw' ? 'Draw' : `${winner} wins`) : (numPlayers < 2 ? 'Waiting...' : `${turn === symbol ? "Your Turn" : "Remote Move"}`)}
+            {winner ? (winner === 'draw' ? 'Draw' : `${winner} wins`) : (!p2pConnected ? 'Waiting...' : `${turn === symbol ? "Your Turn" : "Peer Move"}`)}
           </h2>
         </div>
 
@@ -265,15 +374,15 @@ export default function App() {
             {board.map((cell, i) => (
               <motion.button
                 key={i}
-                whileHover={!cell && turn === symbol && numPlayers === 2 ? { scale: 0.98, backgroundColor: "rgba(255, 255, 255, 0.8)" } : {}}
-                whileTap={!cell && turn === symbol && numPlayers === 2 ? { scale: 0.95 } : {}}
+                whileHover={!cell && turn === symbol && p2pConnected ? { scale: 0.98, backgroundColor: "rgba(255, 255, 255, 0.8)" } : {}}
+                whileTap={!cell && turn === symbol && p2pConnected ? { scale: 0.95 } : {}}
                 onClick={() => makeMove(i)}
                 className={`w-24 h-24 md:w-32 md:h-32 flex items-center justify-center rounded-[1.5rem] md:rounded-3xl transition-all shadow-sm
                   ${cell ? "bg-white" : "bg-white/40 cursor-pointer hover:bg-white"}
-                  ${!cell && turn === symbol && numPlayers === 2 ? "" : "cursor-default"}
+                  ${!cell && turn === symbol && p2pConnected ? "" : "cursor-default opacity-80"}
                   ${winner && "opacity-50"}
                 `}
-                disabled={!!cell || !!winner || turn !== symbol || numPlayers < 2}
+                disabled={!!cell || !!winner || turn !== symbol || !p2pConnected}
               >
                 <AnimatePresence>
                   {cell === "X" && (
@@ -324,11 +433,11 @@ export default function App() {
 
         <div className="mt-16 flex flex-wrap justify-center gap-8 md:gap-12 text-natural-text/40 uppercase tracking-[0.3em] text-[10px] font-sans">
           <span className="flex items-center gap-2">
-            <div className={`w-1.5 h-1.5 rounded-full ${numPlayers === 2 ? 'bg-green-600' : 'bg-orange-400'}`}></div>
-            Local Connection {numPlayers === 2 ? 'Stable' : 'Unstable'}
+            <div className={`w-1.5 h-1.5 rounded-full ${p2pConnected ? 'bg-green-600' : 'bg-orange-400'}`}></div>
+            P2P Channel {p2pConnected ? 'Encrypted' : 'Negotiating'}
           </span>
-          <span>Latency 24ms</span>
-          <span>Spectators Layer 0</span>
+          <span>WebRTC Protocol</span>
+          <span>Latency 2ms</span>
         </div>
       </main>
 

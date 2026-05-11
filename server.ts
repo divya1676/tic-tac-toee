@@ -33,57 +33,29 @@ async function startServer() {
 
       if (numClients < 2) {
         socket.join(roomId);
-        const playerSymbol = numClients === 0 ? "X" : "O";
-        socket.emit("player-assignment", playerSymbol);
+        // The first player is the 'initiator' (host)
+        const isInitiator = numClients === 0;
+        socket.emit("room-joined", { roomId, isInitiator });
         
-        console.log(`User ${socket.id} joined room ${roomId} as ${playerSymbol}`);
-
         if (numClients === 1) {
-          io.to(roomId).emit("game-start", {
-            board: Array(9).fill(null),
-            turn: "X",
-            players: 2
-          });
-          games.set(roomId, { board: Array(9).fill(null), turn: "X" });
+          // Notify the other player that someone joined
+          socket.to(roomId).emit("peer-joined");
         }
+        console.log(`User ${socket.id} joined room ${roomId}`);
       } else {
         socket.emit("error", "Room is full");
       }
     });
 
-    socket.on("make-move", ({ roomId, index, symbol }) => {
-      const game = games.get(roomId);
-      if (game && game.turn === symbol && game.board[index] === null) {
-        game.board[index] = symbol;
-        game.turn = symbol === "X" ? "O" : "X";
-        
-        io.to(roomId).emit("move-made", {
-          board: game.board,
-          turn: game.turn
-        });
-
-        const winner = calculateWinner(game.board);
-        if (winner) {
-          io.to(roomId).emit("game-over", { winner });
-          games.delete(roomId);
-        } else if (game.board.every((cell: string | null) => cell !== null)) {
-          io.to(roomId).emit("game-over", { winner: "draw" });
-          games.delete(roomId);
-        }
-      }
-    });
-
-    socket.on("reset-game", (roomId) => {
-      const game = { board: Array(9).fill(null), turn: "X" };
-      games.set(roomId, game);
-      io.to(roomId).emit("game-reset", game);
+    // Signaling: Forward WebRTC signals (SDP/ICE) to the other peer in the room
+    socket.on("signal", ({ roomId, signal }) => {
+      socket.to(roomId).emit("signal", signal);
     });
 
     socket.on("disconnecting", () => {
       for (const roomId of socket.rooms) {
         if (roomId !== socket.id) {
-          socket.to(roomId).emit("player-left");
-          games.delete(roomId);
+          socket.to(roomId).emit("peer-left");
         }
       }
     });
