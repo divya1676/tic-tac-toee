@@ -351,26 +351,40 @@ export default function App() {
         <div className="absolute top-10 right-10 hidden md:flex items-center gap-6">
           <div className="text-right">
             <div className="text-[10px] uppercase tracking-widest font-sans opacity-60">
-              {winner ? 'Outcome' : p2pConnected ? 'Active Grid' : 'Handshake'}
+              {winner ? 'Outcome' : p2pConnected ? 'Active Grid' : 'Status'}
             </div>
             <div className="text-lg italic">
-              {winner ? (winner === 'draw' ? 'Equality' : `${winner === symbol ? 'Victory' : 'Remote Victory'}`) : (!p2pConnected ? 'Establishing...' : `${turn === symbol ? "Your Move (" + symbol + ")" : "Peer Move (" + turn + ")"}`)}
+              {winner ? (
+                winner === 'draw' ? 'Equality' : `${winner === symbol ? 'Victory' : 'Remote Victory'}`
+              ) : (
+                !p2pConnected ? (numPlayers < 2 ? 'Waiting for Handshake' : 'Synchronizing...') : `${turn === symbol ? "Your Move (" + symbol + ")" : "Peer Move (" + turn + ")"}`
+              )}
             </div>
           </div>
-          <div className={`w-12 h-12 rounded-full border-2 border-natural-border flex items-center justify-center font-bold text-xl italic ${turn === 'X' ? 'text-natural-moss' : 'text-natural-earth'}`}>
+          <div className={`w-12 h-12 rounded-full border-2 border-natural-border flex items-center justify-center font-bold text-xl italic ${turn === 'X' ? 'text-natural-moss' : 'text-natural-earth'} ${!p2pConnected && 'animate-pulse opacity-40'}`}>
              {turn}
           </div>
         </div>
 
         <div className="mb-12 md:hidden text-center mt-20">
           <h2 className="text-3xl font-light italic">
-            {winner ? (winner === 'draw' ? 'Draw' : `${winner} wins`) : (!p2pConnected ? 'Waiting...' : `${turn === symbol ? "Your Turn" : "Peer Move"}`)}
+            {winner ? (winner === 'draw' ? 'Draw' : `${winner} wins`) : (!p2pConnected ? 'Signal Pending' : `${turn === symbol ? "Your Turn" : "Peer Move"}`)}
           </h2>
         </div>
 
         {/* Game Grid */}
         <div className="relative">
-          <div className="grid grid-cols-3 gap-4 md:gap-6 p-4 md:p-6 bg-natural-secondary/50 rounded-[3rem] border border-natural-border/30 backdrop-blur-sm">
+          <div className="grid grid-cols-3 gap-4 md:gap-6 p-4 md:p-6 bg-natural-secondary/50 rounded-[3rem] border border-natural-border/30 backdrop-blur-sm relative">
+            {!p2pConnected && !winner && (
+              <div className="absolute inset-0 z-20 flex items-center justify-center bg-natural-secondary/40 backdrop-blur-[2px] rounded-[3rem]">
+                <div className="text-center p-8">
+                  <div className="w-12 h-12 border-2 border-natural-moss/20 border-t-natural-moss rounded-full animate-spin mx-auto mb-4" />
+                  <p className="text-[10px] uppercase tracking-[0.3em] font-sans text-natural-moss font-bold">
+                    {numPlayers < 2 ? "Awaiting Remote Node" : "Peer Detected // Linking..."}
+                  </p>
+                </div>
+              </div>
+            )}
             {board.map((cell, i) => (
               <motion.button
                 key={i}
